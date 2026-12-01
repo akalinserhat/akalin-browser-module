@@ -22,7 +22,7 @@ DEFAULT_WARM_URLS = [
     u.strip()
     for u in os.getenv(
         "BROWSER_WARM_URLS",
-        "https://chatgpt.com/,https://gemini.google.com/app,https://claude.ai/new,https://chat.deepseek.com/",
+        "https://chatgpt.com/,https://gemini.google.com/app",
     ).split(",")
     if u.strip()
 ]

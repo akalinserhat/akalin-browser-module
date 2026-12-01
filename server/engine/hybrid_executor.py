@@ -21,6 +21,21 @@ logger = logging.getLogger("hybrid_executor")
 class HybridBrowserExecutor:
     """HTTP ve Chromium modları arasında akıllı hibrit yönlendirici."""
 
+    @staticmethod
+    def _build_chromium_proxy_url(proxy_node: Optional[Dict[str, Any]]) -> Optional[str]:
+        """Chromium için güvenli proxy URL'si üretir (public HTTP CONNECT düğümlerinde hatalı 'https://' şemasını 'http://' yapar)."""
+        if not proxy_node or not proxy_node.get("endpoint"):
+            return None
+        endpoint = str(proxy_node["endpoint"]).strip()
+        if "://" in endpoint:
+            return endpoint
+        proto = str(proxy_node.get("protocol") or "http").strip().lower()
+        provider = str(proxy_node.get("provider") or "")
+        # Public feed kaynaklı düz HTTP CONNECT proxy'leri Chromium'a https:// verilince ERR_PROXY_CERTIFICATE_INVALID verir
+        if proto == "https" and (provider.startswith("Public Feed") or int(proxy_node.get("is_pinned") or 0) == 0):
+            proto = "http"
+        return f"{proto}://{endpoint}"
+
     async def prewarm_target_with_proxy(
         self,
         target_url: str,
@@ -30,17 +45,19 @@ class HybridBrowserExecutor:
     ) -> int:
         """Hedef LLM URL'si için çalışan bir proxy seçerek arka planda sıcak sekmeler hazırlar."""
         added = 0
+        exclude_ids: List[str] = []
         for _ in range(max_warm_per_url):
             stats = playwright_driver.warm_pool_stats()
             if stats.get(target_url, 0) >= max_warm_per_url:
                 break
+            next_override: Optional[Dict[str, Any]] = None
             for _attempt in range(max(1, max_attempts)):
-                p_node = None
+                p_node = next_override
                 p_endpoint = None
                 if use_proxy:
-                    p_node = await asyncio.to_thread(proxy_client.get_rotating_proxy, target_url)
-                    if p_node and p_node.get("endpoint"):
-                        p_endpoint = f"{p_node.get('protocol', 'http')}://{p_node.get('endpoint')}"
+                    if not p_node:
+                        p_node = await asyncio.to_thread(proxy_client.get_rotating_proxy, target_url)
+                    p_endpoint = self._build_chromium_proxy_url(p_node)
                 ok = await playwright_driver.prewarm_session(
                     target_url=target_url,
                     proxy_url=p_endpoint,
@@ -48,8 +65,28 @@ class HybridBrowserExecutor:
                     proxy_node=p_node,
                 )
                 if ok:
+                    if p_node and p_node.get("id"):
+                        asyncio.create_task(
+                            asyncio.to_thread(
+                                proxy_client.report_outcome,
+                                p_node["id"],
+                                True,
+                                None,
+                                3,
+                                target_url,
+                                False,
+                            )
+                        )
                     added += 1
                     break
+                if use_proxy and p_node:
+                    pid = str(p_node.get("id") or "")
+                    if pid and pid not in exclude_ids:
+                        exclude_ids.append(pid)
+                    # Prewarm sırasında sayfa/Cloudflare/login sebebiyle giriş kutusu gelmemesi proxy'nin
+                    # ölü olduğu anlamına gelmez; sağlam proxy'lerin havuzdan silinmesini önlemek için
+                    # yalnızca farklı bir yedek proxy ile sonraki denemeyi yap.
+                    next_override = None
         return added
 
     async def execute(
@@ -97,7 +134,7 @@ class HybridBrowserExecutor:
             else:
                 proxy_node = await asyncio.to_thread(proxy_client.get_rotating_proxy, url)
             if not proxy_endpoint and proxy_node and proxy_node.get("endpoint"):
-                proxy_endpoint = f"{proxy_node.get('protocol', 'http')}://{proxy_node.get('endpoint')}"
+                proxy_endpoint = self._build_chromium_proxy_url(proxy_node)
 
         if action == "navigate":
             if not url:
@@ -376,8 +413,9 @@ class HybridBrowserExecutor:
                 if pw_res.get("error"):
                     err_str = str(pw_res.get("error"))
                     incident_res: Dict[str, Any] = {}
+                    # Hata alan oturum sekmesini (proxy_node None olsa bile!) mutlaka kapat ki sonraki deneme kilitli sekmeyi devralmasın
+                    await playwright_driver.close_session(conversation_id)
                     if proxy_node:
-                        await playwright_driver.close_session(conversation_id)
                         incident_res = await asyncio.to_thread(
                             proxy_client.report_failure,
                             proxy_id=proxy_node.get("id"),

@@ -221,6 +221,7 @@ class PlaywrightDriver:
         self._browser = None
         self._sessions: Dict[str, PlaywrightSession] = {}
         self._warm_sessions: Dict[str, List[PlaywrightSession]] = {}
+        self._shared_contexts: Dict[str, Any] = {}
         self._lock = asyncio.Lock()
 
     async def _attach_resource_blocker(self, page: Any) -> None:
@@ -267,10 +268,7 @@ class PlaywrightDriver:
                     kept.append(sess)
             self._warm_sessions[target_url] = kept
         for sess in stale:
-            try:
-                await sess.context.close()
-            except Exception:
-                pass
+            await self._close_session_page(sess)
 
     def warm_pool_stats(self) -> Dict[str, int]:
         """URL bazında hazır bekleyen sıcak sekme sayılarını döner."""
@@ -316,13 +314,19 @@ class PlaywrightDriver:
         try:
             page = await self.get_or_create_page(warm_id, proxy_url=proxy_url, proxy_node=proxy_node)
             await page.goto(target_url, wait_until="domcontentloaded", timeout=12000)
+            input_ready = False
             try:
                 await page.wait_for_selector(
                     "#prompt-textarea, div#prompt-textarea[contenteditable='true'], rich-textarea div[contenteditable='true'], textarea, div[role='textbox']",
-                    timeout=5000,
+                    timeout=6000,
                 )
+                input_ready = True
             except Exception:
-                pass
+                input_ready = False
+            if not input_ready:
+                await self.close_session(warm_id)
+                logger.debug(f"[WarmPool] Giriş kutusu hazır değil, sekme havuza alınmadı: {target_url}")
+                return False
             await self._dismiss_blocking_overlays(page)
             async with self._lock:
                 sess = self._sessions.pop(warm_id, None)
@@ -421,6 +425,51 @@ class PlaywrightDriver:
         )
         logger.info("Playwright Chromium başlatıldı.")
 
+    async def _get_or_create_context(
+        self,
+        proxy_url: Optional[str] = None,
+        user_agent: Optional[str] = None,
+    ) -> Any:
+        """Aynı proxy (veya doğrudan bağlantı) için tek bir BrowserContext paylaşır; yeni sekme (tab) açar."""
+        proxy_key = proxy_url or "__direct__"
+        existing = self._shared_contexts.get(proxy_key)
+        if existing is not None:
+            try:
+                # Context hâlâ canlıysa doğrudan yeniden kullan (yeni 100-200 MB RAM maliyeti oluşturma)
+                _ = existing.pages
+                return existing
+            except Exception:
+                self._shared_contexts.pop(proxy_key, None)
+
+        context_opts: Dict[str, Any] = {
+            "viewport": {"width": 1280, "height": 800},
+            "user_agent": user_agent or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+        }
+        if proxy_url:
+            context_opts["proxy"] = {"server": proxy_url}
+
+        context = await self._browser.new_context(**context_opts)
+        await context.add_init_script(STEALTH_SCRIPT)
+        self._shared_contexts[proxy_key] = context
+        return context
+
+    async def _close_session_page(self, sess: PlaywrightSession) -> None:
+        """Yalnızca oturuma ait sekmeyi (tab) kapatır; paylaşılan context'te başka sekme kalmadıysa onu da kapatır."""
+        try:
+            if not sess.page.is_closed():
+                await sess.page.close()
+        except Exception:
+            pass
+        try:
+            remaining = [p for p in sess.context.pages if not p.is_closed()]
+            if not remaining:
+                proxy_key = sess.proxy_endpoint or "__direct__"
+                if self._shared_contexts.get(proxy_key) is sess.context:
+                    self._shared_contexts.pop(proxy_key, None)
+                await sess.context.close()
+        except Exception:
+            pass
+
     async def get_or_create_page(
         self,
         conversation_id: str,
@@ -435,15 +484,10 @@ class PlaywrightDriver:
                 sess.last_active_at = time.time()
                 return sess.page
 
-            context_opts: Dict[str, Any] = {
-                "viewport": {"width": 1280, "height": 800},
-                "user_agent": user_agent or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
-            }
-            if proxy_url:
-                context_opts["proxy"] = {"server": proxy_url}
-
-            context = await self._browser.new_context(**context_opts)
-            await context.add_init_script(STEALTH_SCRIPT)
+            context = await self._get_or_create_context(
+                proxy_url=proxy_url,
+                user_agent=user_agent,
+            )
             page = await context.new_page()
             await self._attach_resource_blocker(page)
 
@@ -740,26 +784,42 @@ class PlaywrightDriver:
         else:
             await _emit_status("connect", f"Hazır (warm) tarayıcı sekmesi devralındı (0 ms) — {target_url}")
 
-        candidate_selectors = [
-            "#prompt-textarea",
-            "div#prompt-textarea[contenteditable='true']",
-            "rich-textarea div[contenteditable='true']",
-            "div.ql-editor[contenteditable='true']",
-            "textarea#chat-input",
-            "textarea[aria-label*='prompt' i]",
-            "textarea[placeholder*='prompt' i]",
-            "textarea",
-            "div[role='textbox']",
-        ]
+        is_gemini_target = "gemini.google.com" in (target_url or "").lower()
+        is_chatgpt_target = "chatgpt.com" in (target_url or "").lower()
+
+        if is_chatgpt_target:
+            candidate_selectors = [
+                "div#prompt-textarea[contenteditable='true']",
+                "#prompt-textarea:not([data-mobile-composer-prompt])",
+                "div[contenteditable='true'][id='prompt-textarea']",
+                "textarea[name='prompt']:not(#mobile-composer-prompt):not([data-mobile-composer-prompt])",
+                "div[role='textbox'][contenteditable='true']",
+                "div[contenteditable='true']",
+                "textarea[name='prompt']",
+                "textarea#mobile-composer-prompt",
+                "textarea",
+            ]
+        else:
+            candidate_selectors = [
+                "#prompt-textarea",
+                "div#prompt-textarea[contenteditable='true']",
+                "rich-textarea div[contenteditable='true']",
+                "div.ql-editor[contenteditable='true']",
+                "textarea#chat-input",
+                "textarea[aria-label*='prompt' i]",
+                "textarea[placeholder*='prompt' i]",
+                "textarea:not(#mobile-composer-prompt):not([data-mobile-composer-prompt])",
+                "textarea",
+                "div[role='textbox']",
+            ]
 
         # Sayfa henüz yüklenmediyse git ve networkidle yerine doğrudan giriş kutusunun hazır olmasını bekle
-        is_gemini_target = "gemini.google.com" in (target_url or "").lower()
         if not page.url or page.url == "about:blank" or not page.url.startswith("http"):
             await page.goto(target_url, wait_until="domcontentloaded", timeout=timeout_ms)
             try:
                 await page.wait_for_selector(
-                    ", ".join(candidate_selectors[:6]),
-                    timeout=9000 if is_gemini_target else 5500,
+                    ", ".join(candidate_selectors[:5]),
+                    timeout=9000 if (is_gemini_target or is_chatgpt_target) else 5500,
                 )
             except Exception:
                 pass
@@ -784,14 +844,25 @@ class PlaywrightDriver:
                 "inspection": inspection,
             }
 
-        # Aktif giriş alanını bul
+        # Aktif, görünür ve etkin (disabled olmayan) giriş alanını bul
         input_selector = None
+        inp = None
         for sel in candidate_selectors:
-            if await page.locator(sel).count() > 0:
-                input_selector = sel
+            loc = page.locator(sel)
+            cnt = await loc.count()
+            for idx in range(min(cnt, 5)):
+                cand = loc.nth(idx)
+                try:
+                    if await cand.is_visible() and await cand.is_enabled():
+                        input_selector = sel
+                        inp = cand
+                        break
+                except Exception:
+                    continue
+            if inp is not None:
                 break
 
-        if not input_selector:
+        if not input_selector or inp is None:
             inspection = await self.inspect_page_apis_and_controls(conversation_id)
             snap = await self.take_snapshot(conversation_id)
             return {
@@ -854,7 +925,6 @@ class PlaywrightDriver:
                 initial_last_texts[sel] = ""
 
         await self._dismiss_blocking_overlays(page)
-        inp = page.locator(input_selector).first
         try:
             await inp.click(timeout=3000)
         except Exception:
@@ -865,7 +935,7 @@ class PlaywrightDriver:
                 await inp.evaluate("el => el.focus()")
         await asyncio.sleep(0.12)
 
-        # Metni gir: ProseMirror / Quill / React uyumlu gerçek native insert_text kullan (çok satırlı promptlarda bile anlık ve güvenilir)
+        # Metni gir: ProseMirror / Quill / React / Octane uyumlu gerçek native giriş
         is_content_editable = await inp.evaluate("el => el.isContentEditable")
         if is_content_editable:
             try:
@@ -889,34 +959,65 @@ class PlaywrightDriver:
                     [input_selector, prompt_text],
                 )
         else:
-            await inp.fill("")
-            await inp.fill(prompt_text)
+            try:
+                await inp.fill("", timeout=8000)
+                await inp.fill(prompt_text, timeout=15000)
+            except Exception:
+                await inp.evaluate(
+                    """(el, text) => {
+                        el.focus();
+                        const setter = Object.getOwnPropertyDescriptor(
+                            window.HTMLTextAreaElement.prototype, 'value'
+                        )?.set;
+                        if (setter) {
+                            setter.call(el, text);
+                        } else {
+                            el.value = text;
+                        }
+                        el.dispatchEvent(new Event('input', { bubbles: true }));
+                        el.dispatchEvent(new Event('change', { bubbles: true }));
+                    }""",
+                    prompt_text,
+                )
 
-        await asyncio.sleep(0.25)
-
-        # Gönder tetikle (Enter veya Gönder Butonu)
+        # Gönder tetikle: ChatGPT Octane gibi arayüzlerde "Send message" / button[type='submit']
+        # metin girildikten 1-3 sn sonra hidrate olup görünür hale gelir; kısa poll ile bekleyip tıkla.
         send_btn_candidates = [
             "button[data-testid='send-button']",
             "button[data-testid='composer-submit-button']",
+            "button[type='submit'][aria-label*='Send' i]",
+            "button[type='submit']",
             "button[aria-label*='Send' i]",
             "button[aria-label*='Gönder' i]",
             "button.send-button",
             "div[role='button'][aria-label*='Send' i]",
             "div[role='button'][aria-label*='Gönder' i]",
         ]
-        clicked_send = False
-        for btn_sel in send_btn_candidates:
-            btn = page.locator(btn_sel).first
-            if await btn.count() > 0 and await btn.is_visible():
-                is_disabled = await btn.get_attribute("disabled")
-                aria_disabled = await btn.get_attribute("aria-disabled")
-                if not is_disabled and aria_disabled != "true":
+
+        async def _try_click_send_button() -> bool:
+            for btn_sel in send_btn_candidates:
+                btn_loc = page.locator(btn_sel)
+                b_cnt = await btn_loc.count()
+                for b_idx in range(min(b_cnt, 3)):
+                    btn = btn_loc.nth(b_idx)
                     try:
-                        await btn.click(timeout=2500)
-                        clicked_send = True
-                        break
+                        if await btn.is_visible() and await btn.is_enabled():
+                            is_disabled = await btn.get_attribute("disabled")
+                            aria_disabled = await btn.get_attribute("aria-disabled")
+                            if not is_disabled and aria_disabled != "true":
+                                await btn.click(timeout=2500)
+                                return True
                     except Exception:
-                        pass
+                        continue
+            return False
+
+        clicked_send = False
+        send_wait_deadline = time.time() + (4.5 if "chatgpt.com" in (target_url or "").lower() else 1.5)
+        while time.time() < send_wait_deadline:
+            await asyncio.sleep(0.25)
+            if await _try_click_send_button():
+                clicked_send = True
+                break
 
         if not clicked_send:
             await page.keyboard.press("Enter")
@@ -926,8 +1027,8 @@ class PlaywrightDriver:
         # Yeni cevabın üretilmesini hızlı poll (0.25s), canlı delta akışı ve fail-fast ile bekle
         response_text = ""
         start_wait = time.time()
-        max_wait_sec = 120.0 if is_gemini_target else 60.0
-        fail_fast_no_activity_sec = 15.0 if is_gemini_target else 11.0
+        max_wait_sec = 120.0 if (is_gemini_target or is_chatgpt_target) else 60.0
+        fail_fast_no_activity_sec = 22.0 if (is_gemini_target or is_chatgpt_target) else 11.0
         new_message_detected = False
         stream_started_announced = False
         active_selector = None
@@ -1166,11 +1267,12 @@ class PlaywrightDriver:
                             response_text = extracted.strip()
                             break
 
-                # 4. 3.5 sn geçtiyse ve hâlâ hareket yoksa Enter'ı 1 kez daha dene
+                # 4. 3.5 sn geçtiyse ve hâlâ hareket yoksa önce Send butonunu, yoksa Enter'ı 1 kez daha dene
                 if not retried_enter and elapsed >= 3.5:
                     retried_enter = True
                     try:
-                        await page.keyboard.press("Enter")
+                        if not await _try_click_send_button():
+                            await page.keyboard.press("Enter")
                     except Exception:
                         pass
 
@@ -1201,27 +1303,19 @@ class PlaywrightDriver:
                 except Exception:
                     pass
 
-        # Bir sonraki yeni sohbet için arka planda hazır sekme ısıt
-        try:
-            asyncio.create_task(self.prewarm_session(target_url, proxy_url=proxy_url))
-        except Exception:
-            pass
-
         # Tekrar en güncel API ve IP durumunu al
         post_inspection = await self.inspect_page_apis_and_controls(conversation_id)
 
         if not response_text or _is_echo_or_chrome_noise(response_text):
-            # Eğer sayfa hâlâ boş açılış URL'sindeyse veya yanıt sadece istem yankısı/çöp ise asistan yanıtı oluşmamıştır
-            if page.url.rstrip("/") == target_url.rstrip("/") or is_gemini_target:
-                return {
-                    "success": False,
-                    "error": f"Sanal tarayıcıda geçerli bir asistan yanıtı oluşmadı ({target_url}).",
-                    "url": page.url,
-                    "title": post_inspection.get("title", title),
-                    "inspection": post_inspection,
-                }
-            snap = await self.take_snapshot(conversation_id)
-            response_text = snap.get("snapshot_text", "")
+            # Geçerli bir asistan yanıtı yakalanamadıysa sayfa snapshot'ını (kullanıcı/sistem promptu yankısı)
+            # asla model yanıtı olarak döndürme; açıkça başarısız bildir.
+            return {
+                "success": False,
+                "error": f"Sanal tarayıcıda geçerli bir asistan yanıtı oluşmadı ({target_url}).",
+                "url": page.url,
+                "title": post_inspection.get("title", title),
+                "inspection": post_inspection,
+            }
 
         return {
             "success": True,
@@ -1233,31 +1327,38 @@ class PlaywrightDriver:
         }
 
     async def close_session(self, conversation_id: str) -> bool:
+        sess: Optional[PlaywrightSession] = None
         async with self._lock:
             if conversation_id in self._sessions:
                 sess = self._sessions.pop(conversation_id)
-                try:
-                    await sess.context.close()
-                except Exception:
-                    pass
-                return True
-            return False
+        if sess is not None:
+            await self._close_session_page(sess)
+            return True
+        return False
 
     async def shutdown(self) -> None:
         async with self._lock:
             for sess in list(self._sessions.values()):
                 try:
-                    await sess.context.close()
+                    if not sess.page.is_closed():
+                        await sess.page.close()
                 except Exception:
                     pass
             self._sessions.clear()
             for pool in list(self._warm_sessions.values()):
                 for sess in pool:
                     try:
-                        await sess.context.close()
+                        if not sess.page.is_closed():
+                            await sess.page.close()
                     except Exception:
                         pass
             self._warm_sessions.clear()
+            for ctx in list(self._shared_contexts.values()):
+                try:
+                    await ctx.close()
+                except Exception:
+                    pass
+            self._shared_contexts.clear()
             if self._browser:
                 await self._browser.close()
                 self._browser = None
